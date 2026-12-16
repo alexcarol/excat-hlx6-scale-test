@@ -720,9 +720,13 @@ async function uploadFile(file, { org, site, token, pacer, stats }) {
   }
 }
 
-async function runBulkJob(topic, { org, site, token, pacer }) {
+function buildBulkPaths(files) {
+  return files.map((f) => (f.path === 'index.html' ? '/' : `/${f.path.replace(/\.html$/, '')}`));
+}
+
+async function runBulkJob(topic, { org, site, token, pacer, paths }) {
   const startUrl = `${API_BASE}/${org}/sites/${site}/${topic}/`;
-  console.log(`\nStarting bulk ${topic} job for /* via POST ${startUrl} ...`);
+  console.log(`\nStarting bulk ${topic} job (${paths.length} explicit paths, skipping /.versions) via POST ${startUrl} ...`);
 
   await pacer.acquire();
   const res = await fetch(startUrl, {
@@ -732,7 +736,7 @@ async function runBulkJob(topic, { org, site, token, pacer }) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      paths: ['/*'],
+      paths,
       forceAsync: true,
       delete: false,
     }),
@@ -965,11 +969,12 @@ async function main() {
   }
 
   const bulkPacer = createSharedPacer(1);
+  const bulkPaths = buildBulkPaths(files);
   if (opts.bulkPreview) {
-    await runBulkJob('preview', { org: opts.org, site: opts.site, token: opts.token, pacer: bulkPacer });
+    await runBulkJob('preview', { org: opts.org, site: opts.site, token: opts.token, pacer: bulkPacer, paths: bulkPaths });
   }
   if (opts.bulkPublish) {
-    await runBulkJob('live', { org: opts.org, site: opts.site, token: opts.token, pacer: bulkPacer });
+    await runBulkJob('live', { org: opts.org, site: opts.site, token: opts.token, pacer: bulkPacer, paths: bulkPaths });
   }
 }
 
