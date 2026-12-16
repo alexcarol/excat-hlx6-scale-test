@@ -1,34 +1,43 @@
-# Your Project's Title...
-Your project's description...
+# Experience Catalyst — Helix 6 Scale Test Site
+
+Synthetic AEM Edge Delivery Services (Helix 6 / built-in SourceBus content source) repository for reproducing and verifying `HTTP 429` rate-limit and scalability behavior on large sites (~750 to ~6,000+ pages across 375 folders).
 
 ## Environments
 - Preview: https://main--excat-hlx6-scale-test--alexcarol.aem.page/
 - Live: https://main--excat-hlx6-scale-test--alexcarol.aem.live/
 
-## Documentation
+## One-time setup (Helix 6 built-in content source)
 
-Before using the aem-boilerplate, we recommend you to go through the documentation on https://www.aem.live/docs/ and more specifically:
-1. [Developer Tutorial](https://www.aem.live/developer/tutorial)
-2. [The Anatomy of a Project](https://www.aem.live/developer/anatomy-of-a-project)
-3. [Web Performance](https://www.aem.live/developer/keeping-it-100)
-4. [Markup, Sections, Blocks, and Auto Blocking](https://www.aem.live/developer/markup-sections-blocks)
+1. Install the [AEM Code Sync GitHub App](https://github.com/apps/aem-code-sync) on `alexcarol/excat-hlx6-scale-test`.
+2. During setup, choose **"use a different content source"** and select **"built-in"** (Helix 6 SourceBus).
+3. Verify the site registered as `sourcebus`:
+   ```sh
+   curl -s https://admin.hlx.page/sidekick/alexcarol/excat-hlx6-scale-test/main/config.json
+   ```
+   Expected response includes `"contentSourceType": "sourcebus"`.
 
-## Installation
+## Seeding content
+
+`tools/seed-hlx6.mjs` uploads valid EDS HTML pages directly to `https://api.aem.live/alexcarol/sites/excat-hlx6-scale-test/source/...` through a shared 7 RPS pacer (below Fastly's 10 RPS / 100-req-per-10s limit), honors `Retry-After` on `429`/`503`, and checkpoints progress in `.seed-state.json` so interrupted runs resume cleanly.
+
+Get an IMS Bearer token from a signed-in AEM session (for example from [tools.aem.live/tools/admin-edit/index.html](https://tools.aem.live/tools/admin-edit/index.html)), then run:
 
 ```sh
-npm i
+# Dry run (no network calls)
+node tools/seed-hlx6.mjs --mode smoke --dry-run
+node tools/seed-hlx6.mjs --mode full --dry-run
+
+# Smoke corpus: 375 folders, 753 files (~2 min at 7 RPS)
+# Already exceeds Fastly's 100 req/10s listing limit on recursive crawl
+IMS_TOKEN="<bearer-token>" node tools/seed-hlx6.mjs --mode smoke --bulk-preview
+
+# Full enterprise corpus: 375 folders, 6,003 files (~14 min at 7 RPS)
+IMS_TOKEN="<bearer-token>" node tools/seed-hlx6.mjs --mode full --bulk-preview
 ```
 
-## Linting
+Add `--bulk-publish` as well if you also want the `live` partition populated for `fetchSitePublishStatusHlx6` testing.
 
-```sh
-npm run lint
-```
+## Reproducing in Experience Catalyst
 
-## Local development
-
-1. Create a new repository based on the `aem-boilerplate` template
-1. Add the [AEM Code Sync GitHub App](https://github.com/apps/aem-code-sync) to the repository
-1. Install the [AEM CLI](https://github.com/adobe/helix-cli): `npm install -g @adobe/aem-cli`
-1. Start AEM Proxy: `aem up` (opens your browser at `http://localhost:3000`)
-1. Open the `excat-hlx6-scale-test` directory in your favorite IDE and start coding :)
+1. Connect `alexcarol/excat-hlx6-scale-test` in Experience Catalyst against `main` (before Phase 1) and observe `HTTP 429` errors during connect/startup sync, document listing, single-page download, and publish-status polling.
+2. Switch `workspace-service` + `frontend` to the Phase 1 branch (`acarolcampre-adobe-fix-da-hlx6-rate-limit-phase-1`), reconnect, browse/download pages, and run Sync ▸ Pull ▸ Content to confirm clean operation without hitting Fastly's rate-limit penalty box.
