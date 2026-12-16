@@ -73,7 +73,8 @@ Options:
   --concurrency <n>     In-flight worker count behind the shared pacer (default: 4)
   --token <token>       Explicit IMS Bearer token (overrides cached/browser auth)
   --token-file <path>   Cached IMS token file (default: ${DEFAULT_TOKEN_FILE})
-  --login               Force a fresh browser IMS login and update the cached token
+  --login               Force a fresh browser IMS login (with prompt=login to pick account/org)
+  --no-open             Print the IMS sign-in URL instead of auto-opening the default browser
   --logout              Delete the cached token file and exit
   --state-file <path>   Resume state file (default: .seed-state.json)
   --fresh               Ignore existing state file and re-upload all files
@@ -114,6 +115,7 @@ function parseArgs(argv) {
     token: process.env.IMS_TOKEN || '',
     tokenFile: DEFAULT_TOKEN_FILE,
     login: false,
+    noOpen: false,
     logout: false,
     stateFile: '.seed-state.json',
     fresh: false,
@@ -174,6 +176,9 @@ function parseArgs(argv) {
         break;
       case '--login':
         opts.login = true;
+        break;
+      case '--no-open':
+        opts.noOpen = true;
         break;
       case '--logout':
         opts.logout = true;
@@ -423,14 +428,33 @@ function saveStoredToken(tokenPath, tokenData) {
   renameSync(tmpPath, tokenPath);
 }
 
-function buildImsAuthUrl() {
+function buildImsAuthUrl({ prompt } = {}) {
   const params = new URLSearchParams({
     response_type: 'token',
     client_id: IMS_CLIENT_ID,
     scope: IMS_SCOPE,
     redirect_uri: OAUTH_REDIRECT_URI,
   });
+  if (prompt) {
+    params.set('prompt', prompt);
+  }
   return `${IMS_ORIGIN}/ims/authorize/v2?${params}`;
+}
+
+async function fetchProfileSummary(token) {
+  try {
+    const res = await fetch(`${API_BASE}/profile`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const p = data?.profile;
+    if (!p?.email) return null;
+    const details = [p.ownerOrg, p.dmaTenantId].filter(Boolean).join(', ');
+    return details ? `${p.email} (${details})` : p.email;
+  } catch {
+    return null;
+  }
 }
 
 function openBrowser(url) {
@@ -454,7 +478,7 @@ function openBrowser(url) {
   });
 }
 
-function loginViaBrowser(tokenPath) {
+function loginViaBrowser(tokenPath, { prompt, noOpen = false } = {}) {
   return new Promise((resolveToken, rejectToken) => {
     let timeout;
     const server = http.createServer((req, res) => {
@@ -518,10 +542,15 @@ function loginViaBrowser(tokenPath) {
     });
 
     server.listen(OAUTH_CALLBACK_PORT, 'localhost', async () => {
-      const authUrl = buildImsAuthUrl();
-      console.log('Opening Adobe IMS sign-in in your browser (matching adobe/aem-desktop)...');
-      console.log(`If the browser did not open, visit:\n  ${authUrl}`);
-      await openBrowser(authUrl);
+      const authUrl = buildImsAuthUrl({ prompt });
+      if (noOpen) {
+        console.log('Open this Adobe IMS sign-in URL in the browser profile that owns this site:');
+        console.log(`  ${authUrl}`);
+      } else {
+        console.log('Opening Adobe IMS sign-in in your browser (matching adobe/aem-desktop)...');
+        console.log(`If the browser did not open (or you want another profile), visit:\n  ${authUrl}`);
+        await openBrowser(authUrl);
+      }
     });
 
     timeout = setTimeout(() => {
@@ -557,10 +586,16 @@ async function resolveAuthToken(opts) {
     }
   }
 
-  const { token, expiresAt } = await loginViaBrowser(tokenPath);
+  const { token, expiresAt } = await loginViaBrowser(tokenPath, {
+    prompt: opts.login ? 'login' : undefined,
+    noOpen: opts.noOpen,
+  });
   const remaining = expiresAt ? formatDuration(expiresAt - Date.now()) : 'unknown';
-  console.log(`Signed in via Adobe IMS; token cached at ${tokenPath} (expires in ~${remaining})`);
-  return { token, source: 'browser', tokenPath };
+  const identity = await fetchProfileSummary(token);
+  console.log(
+    `Signed in via Adobe IMS${identity ? ` as ${identity}` : ''}; token cached at ${tokenPath} (expires in ~${remaining})`,
+  );
+  return { token, source: 'browser', tokenPath, identity };
 }
 
 async function verifySourcebusConfig(org, site, token) {
@@ -581,9 +616,11 @@ async function verifySourcebusConfig(org, site, token) {
 
   if (res.status === 401 || res.status === 403) {
     const detail = res.headers.get('x-error') || body.slice(0, 200);
+    const identity = await fetchProfileSummary(token);
+    const who = identity ? ` for ${identity}` : '';
     const err = new Error(
-      `Sidekick config check rejected token (HTTP ${res.status}) from ${url}: ${detail}\n`
-      + 'Re-run with --login to sign in again with an IMS account that has access to this site.',
+      `Sidekick config check rejected token (HTTP ${res.status})${who} from ${url}: ${detail}\n`
+      + 'Re-run with --login (or --login --no-open to paste the URL into another browser profile) using an IMS account with access to this site.',
     );
     err.authRejected = true;
     throw err;
@@ -810,12 +847,22 @@ async function main() {
       await verifySourcebusConfig(opts.org, opts.site, opts.token);
     } catch (err) {
       if (err.authRejected && (auth.source === 'cache' || auth.source === 'aem-desktop')) {
-        console.warn('Cached IMS token was rejected; opening browser to refresh sign-in...');
-        const refreshed = await loginViaBrowser(auth.tokenPath);
+        console.warn('Cached IMS token was rejected; opening browser to sign in again (prompt=login)...');
+        const refreshed = await loginViaBrowser(auth.tokenPath, { prompt: 'login', noOpen: opts.noOpen });
         auth = { token: refreshed.token, source: 'browser', tokenPath: auth.tokenPath };
         opts.token = auth.token;
-        await verifySourcebusConfig(opts.org, opts.site, opts.token);
+        try {
+          await verifySourcebusConfig(opts.org, opts.site, opts.token);
+        } catch (retryErr) {
+          if (retryErr.authRejected && existsSync(auth.tokenPath)) {
+            unlinkSync(auth.tokenPath);
+          }
+          throw retryErr;
+        }
       } else {
+        if (err.authRejected && auth.source === 'browser' && existsSync(auth.tokenPath)) {
+          unlinkSync(auth.tokenPath);
+        }
         throw err;
       }
     }

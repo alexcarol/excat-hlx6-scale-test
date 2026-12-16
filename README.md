@@ -28,7 +28,7 @@ By default, the seeder reuses the same browser IMS OAuth flow as `adobe/aem-desk
 2. Otherwise checks `.da-token.json` (gitignored, mode `0600`) and AEM Desktop's saved token if installed.
 3. Otherwise opens Adobe IMS sign-in in your browser, captures the token automatically, and caches it in `.da-token.json`.
 
-Use `--login` to force a fresh browser sign-in or `--logout` to remove `.da-token.json`.
+Use `--login` to force a fresh browser sign-in with account/org selection (`prompt=login`), add `--no-open` to print the URL so you can paste it into a specific browser profile, or use `--logout` to remove `.da-token.json`.
 
 ```sh
 # Dry run (no network calls or login)
