@@ -10,13 +10,32 @@
  * Zero external dependencies. Requires Node.js 20+.
  */
 
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import http from 'node:http';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 const DEFAULT_ORG = 'alexcarol';
 const DEFAULT_SITE = 'excat-hlx6-scale-test';
 const API_BASE = 'https://api.aem.live';
 const SIDEKICK_BASE = 'https://admin.hlx.page/sidekick';
+
+// Same IMS implicit OAuth configuration used by adobe/aem-desktop (src/main/da-auth.js).
+const IMS_ORIGIN = 'https://ims-na1.adobelogin.com';
+const IMS_CLIENT_ID = 'darkalley';
+const IMS_SCOPE = 'ab.manage,AdobeID,gnav,openid,org.read,read_organizations,session,aem.frontend.all,additional_info.ownerOrg,additional_info.projectedProductContext,account_cluster.read';
+const OAUTH_CALLBACK_PORT = 9898;
+const OAUTH_REDIRECT_URI = `http://localhost:${OAUTH_CALLBACK_PORT}/callback`;
+const OAUTH_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_TOKEN_FILE = '.da-token.json';
 
 const MODES = {
   // 15 * 25 = 375 folders * 2 pages = 750 pages + 3 root files = 753 files (~1.8 min @ 7 RPS)
@@ -34,7 +53,12 @@ const JOB_POLL_TIMEOUT_MS = 30 * 60_000;
 const STATE_FLUSH_INTERVAL = 50;
 
 function printUsage() {
-  console.log(`Usage: IMS_TOKEN=<token> node tools/seed-hlx6.mjs [options]
+  console.log(`Usage: node tools/seed-hlx6.mjs [options]
+
+Authentication (zero-paste browser login by default, matching adobe/aem-desktop):
+  - Checks IMS_TOKEN / --token first, then cached .da-token.json (and AEM Desktop's
+    saved token if installed), and otherwise opens Adobe IMS sign-in in your browser
+    via http://localhost:${OAUTH_CALLBACK_PORT}/callback and caches the token in .da-token.json.
 
 Options:
   --org <org>           GitHub org / owner (default: ${DEFAULT_ORG})
@@ -47,7 +71,10 @@ Options:
   --pages <n>           Override page count per sub-folder
   --rps <n>             Max requests per second across all workers (default: 7)
   --concurrency <n>     In-flight worker count behind the shared pacer (default: 4)
-  --token <token>       IMS Bearer token (prefer IMS_TOKEN env var to keep shell history clean)
+  --token <token>       Explicit IMS Bearer token (overrides cached/browser auth)
+  --token-file <path>   Cached IMS token file (default: ${DEFAULT_TOKEN_FILE})
+  --login               Force a fresh browser IMS login and update the cached token
+  --logout              Delete the cached token file and exit
   --state-file <path>   Resume state file (default: .seed-state.json)
   --fresh               Ignore existing state file and re-upload all files
   --skip-verify         Skip checking sidekick config for contentSourceType="sourcebus"
@@ -85,6 +112,9 @@ function parseArgs(argv) {
     rps: 7,
     concurrency: 4,
     token: process.env.IMS_TOKEN || '',
+    tokenFile: DEFAULT_TOKEN_FILE,
+    login: false,
+    logout: false,
     stateFile: '.seed-state.json',
     fresh: false,
     skipVerify: false,
@@ -138,6 +168,15 @@ function parseArgs(argv) {
         break;
       case '--token':
         opts.token = next();
+        break;
+      case '--token-file':
+        opts.tokenFile = next();
+        break;
+      case '--login':
+        opts.login = true;
+        break;
+      case '--logout':
+        opts.logout = true;
         break;
       case '--state-file':
         opts.stateFile = next();
@@ -343,9 +382,192 @@ function saveCompletedSet(statePath, org, site, completed) {
   renameSync(tmpPath, statePath);
 }
 
-async function verifySourcebusConfig(org, site) {
+function resolveAemDesktopTokenPath() {
+  const fromEnv = process.env.AEM_DESKTOP_USER_DATA;
+  if (fromEnv) return join(fromEnv, DEFAULT_TOKEN_FILE);
+  const home = homedir();
+  if (process.platform === 'darwin') {
+    return join(home, 'Library', 'Application Support', 'AEM Desktop', DEFAULT_TOKEN_FILE);
+  }
+  if (process.platform === 'win32') {
+    return join(process.env.APPDATA || join(home, 'AppData', 'Roaming'), 'AEM Desktop', DEFAULT_TOKEN_FILE);
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'AEM Desktop', DEFAULT_TOKEN_FILE);
+}
+
+function loadStoredToken(tokenPath) {
+  if (!existsSync(tokenPath)) return null;
+  try {
+    return JSON.parse(readFileSync(tokenPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function isTokenExpired(stored) {
+  if (!stored?.access_token) return true;
+  if (stored.expires_at) {
+    return Date.now() >= stored.expires_at - 60_000;
+  }
+  return true;
+}
+
+function saveStoredToken(tokenPath, tokenData) {
+  const tmpPath = `${tokenPath}.tmp`;
+  writeFileSync(tmpPath, `${JSON.stringify(tokenData, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(tmpPath, 0o600);
+  } catch {
+    // Best-effort on non-POSIX filesystems
+  }
+  renameSync(tmpPath, tokenPath);
+}
+
+function buildImsAuthUrl() {
+  const params = new URLSearchParams({
+    response_type: 'token',
+    client_id: IMS_CLIENT_ID,
+    scope: IMS_SCOPE,
+    redirect_uri: OAUTH_REDIRECT_URI,
+  });
+  return `${IMS_ORIGIN}/ims/authorize/v2?${params}`;
+}
+
+function openBrowser(url) {
+  let cmd;
+  let args;
+  if (process.platform === 'darwin') {
+    cmd = 'open';
+    args = [url];
+  } else if (process.platform === 'win32') {
+    cmd = 'cmd';
+    args = ['/c', 'start', '', url];
+  } else {
+    cmd = 'xdg-open';
+    args = [url];
+  }
+  return new Promise((resolvePromise) => {
+    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+    child.on('error', () => resolvePromise(false));
+    child.unref();
+    resolvePromise(true);
+  });
+}
+
+function loginViaBrowser(tokenPath) {
+  return new Promise((resolveToken, rejectToken) => {
+    let timeout;
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url, `http://localhost:${OAUTH_CALLBACK_PORT}`);
+
+      if (url.pathname === '/callback') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(`<!DOCTYPE html><html><head><title>Logging in...</title></head><body>
+<script>
+  const p = new URLSearchParams(window.location.hash.substring(1));
+  const token = p.get('access_token');
+  const expiresIn = p.get('expires_in');
+  const error = p.get('error');
+  const dest = token
+    ? '/token?access_token=' + encodeURIComponent(token) + (expiresIn ? '&expires_in=' + encodeURIComponent(expiresIn) : '')
+    : '/token?error=' + encodeURIComponent(error || 'unknown');
+  const loggedInUrl = 'https://tools.aem.live/cli/logged-in';
+  if (!token) {
+    fetch(dest);
+    document.body.innerHTML = '<h2>Login failed.</h2>';
+    const errP = document.createElement('p');
+    errP.textContent = error || 'Unknown error';
+    document.body.appendChild(errP);
+  } else {
+    fetch(dest)
+      .then(() => { window.location.href = loggedInUrl; })
+      .catch(() => {
+        document.body.innerHTML = '<h2>Login failed.</h2><p>Could not complete login.</p>';
+      });
+  }
+</script></body></html>`);
+        return;
+      }
+
+      if (url.pathname === '/token') {
+        const token = url.searchParams.get('access_token');
+        const expiresIn = url.searchParams.get('expires_in');
+        const error = url.searchParams.get('error');
+        res.writeHead(200);
+        res.end();
+        clearTimeout(timeout);
+        server.close();
+        if (token) {
+          const parsedExpiresIn = expiresIn ? Number.parseInt(expiresIn, 10) : null;
+          const expiresAt = Number.isFinite(parsedExpiresIn) ? Date.now() + (parsedExpiresIn * 1000) : null;
+          saveStoredToken(tokenPath, { access_token: token, expires_at: expiresAt });
+          resolveToken({ token, expiresAt });
+        } else {
+          rejectToken(new Error(`IMS login failed: ${error || 'unknown error'}`));
+        }
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.on('error', (err) => {
+      clearTimeout(timeout);
+      rejectToken(new Error(`Could not start OAuth callback server on port ${OAUTH_CALLBACK_PORT}: ${err.message}`));
+    });
+
+    server.listen(OAUTH_CALLBACK_PORT, 'localhost', async () => {
+      const authUrl = buildImsAuthUrl();
+      console.log('Opening Adobe IMS sign-in in your browser (matching adobe/aem-desktop)...');
+      console.log(`If the browser did not open, visit:\n  ${authUrl}`);
+      await openBrowser(authUrl);
+    });
+
+    timeout = setTimeout(() => {
+      server.close();
+      rejectToken(new Error('IMS browser login timed out after 5 minutes. Re-run to try again.'));
+    }, OAUTH_TIMEOUT_MS);
+  });
+}
+
+async function resolveAuthToken(opts) {
+  const tokenPath = resolve(process.cwd(), opts.tokenFile);
+
+  if (opts.token && !opts.login) {
+    return { token: opts.token, source: 'explicit', tokenPath };
+  }
+
+  if (!opts.login) {
+    const localStored = loadStoredToken(tokenPath);
+    if (localStored && !isTokenExpired(localStored)) {
+      const remaining = localStored.expires_at ? formatDuration(localStored.expires_at - Date.now()) : 'unknown';
+      console.log(`Using cached IMS token from ${tokenPath} (expires in ~${remaining})`);
+      return { token: localStored.access_token, source: 'cache', tokenPath };
+    }
+
+    const desktopPath = resolveAemDesktopTokenPath();
+    if (desktopPath !== tokenPath) {
+      const desktopStored = loadStoredToken(desktopPath);
+      if (desktopStored && !isTokenExpired(desktopStored)) {
+        const remaining = desktopStored.expires_at ? formatDuration(desktopStored.expires_at - Date.now()) : 'unknown';
+        console.log(`Using AEM Desktop IMS token from ${desktopPath} (expires in ~${remaining})`);
+        return { token: desktopStored.access_token, source: 'aem-desktop', tokenPath };
+      }
+    }
+  }
+
+  const { token, expiresAt } = await loginViaBrowser(tokenPath);
+  const remaining = expiresAt ? formatDuration(expiresAt - Date.now()) : 'unknown';
+  console.log(`Signed in via Adobe IMS; token cached at ${tokenPath} (expires in ~${remaining})`);
+  return { token, source: 'browser', tokenPath };
+}
+
+async function verifySourcebusConfig(org, site, token) {
   const url = `${SIDEKICK_BASE}/${org}/${site}/main/config.json`;
-  const res = await fetch(url);
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
   const body = await res.text();
 
   if (res.status === 404) {
@@ -355,6 +577,16 @@ async function verifySourcebusConfig(org, site) {
       + '  "use a different content source" -> "built-in" (Helix 6 SourceBus),\n'
       + 'then re-run this script (or pass --skip-verify to bypass).',
     );
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    const detail = res.headers.get('x-error') || body.slice(0, 200);
+    const err = new Error(
+      `Sidekick config check rejected token (HTTP ${res.status}) from ${url}: ${detail}\n`
+      + 'Re-run with --login to sign in again with an IMS account that has access to this site.',
+    );
+    err.authRejected = true;
+    throw err;
   }
 
   if (!res.ok) {
@@ -368,14 +600,20 @@ async function verifySourcebusConfig(org, site) {
     throw new Error(`Sidekick config at ${url} is not valid JSON: ${err.message}`);
   }
 
-  if (config.contentSourceType !== 'sourcebus') {
+  const isSourcebus = config.contentSourceType === 'sourcebus'
+    || (typeof config.contentSourceUrl === 'string' && config.contentSourceUrl.startsWith(`${API_BASE}/`));
+  if (!isSourcebus) {
     throw new Error(
-      `Expected contentSourceType="sourcebus" for ${org}/${site}, got "${config.contentSourceType ?? 'missing'}".\n`
+      `Expected contentSourceType="sourcebus" (or api.aem.live contentSourceUrl) for ${org}/${site}, `
+      + `got contentSourceType="${config.contentSourceType ?? 'missing'}", contentSourceUrl="${config.contentSourceUrl ?? 'missing'}".\n`
       + 'Configure the site with AEM Code Sync using the "built-in" content source (or pass --skip-verify).',
     );
   }
 
-  console.log(`Verified ${org}/${site} sidekick config: contentSourceType="${config.contentSourceType}"`);
+  console.log(
+    `Verified ${org}/${site} sidekick config: contentSourceType="${config.contentSourceType ?? 'n/a'}"`
+    + (config.contentSourceUrl ? `, contentSourceUrl="${config.contentSourceUrl}"` : ''),
+  );
 }
 
 async function uploadFile(file, { org, site, token, pacer, stats }) {
@@ -537,6 +775,17 @@ async function main() {
     return;
   }
 
+  if (opts.logout) {
+    const tokenPath = resolve(process.cwd(), opts.tokenFile);
+    if (existsSync(tokenPath)) {
+      unlinkSync(tokenPath);
+      console.log(`Removed cached IMS token at ${tokenPath}`);
+    } else {
+      console.log(`No cached IMS token found at ${tokenPath}`);
+    }
+    return;
+  }
+
   const files = buildFiles(opts);
   const totalFolders = opts.top * opts.sub;
   const estimatedSeconds = Math.ceil(files.length / opts.rps);
@@ -553,15 +802,23 @@ async function main() {
     return;
   }
 
-  if (!opts.token) {
-    throw new Error(
-      'Missing IMS token. Set IMS_TOKEN=<your-bearer-token> in the environment (or pass --token) and re-run.\n'
-      + 'Tip: open https://tools.aem.live/tools/admin-edit/index.html, sign in, and copy your Bearer token.',
-    );
-  }
+  let auth = await resolveAuthToken(opts);
+  opts.token = auth.token;
 
   if (!opts.skipVerify) {
-    await verifySourcebusConfig(opts.org, opts.site);
+    try {
+      await verifySourcebusConfig(opts.org, opts.site, opts.token);
+    } catch (err) {
+      if (err.authRejected && (auth.source === 'cache' || auth.source === 'aem-desktop')) {
+        console.warn('Cached IMS token was rejected; opening browser to refresh sign-in...');
+        const refreshed = await loginViaBrowser(auth.tokenPath);
+        auth = { token: refreshed.token, source: 'browser', tokenPath: auth.tokenPath };
+        opts.token = auth.token;
+        await verifySourcebusConfig(opts.org, opts.site, opts.token);
+      } else {
+        throw err;
+      }
+    }
   }
 
   const statePath = resolve(process.cwd(), opts.stateFile);

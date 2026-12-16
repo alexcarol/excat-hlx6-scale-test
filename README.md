@@ -20,19 +20,28 @@ Synthetic AEM Edge Delivery Services (Helix 6 / built-in SourceBus content sourc
 
 `tools/seed-hlx6.mjs` uploads valid EDS HTML pages directly to `https://api.aem.live/alexcarol/sites/excat-hlx6-scale-test/source/...` through a shared 7 RPS pacer (below Fastly's 10 RPS / 100-req-per-10s limit), honors `Retry-After` on `429`/`503`, and checkpoints progress in `.seed-state.json` so interrupted runs resume cleanly.
 
-Get an IMS Bearer token from a signed-in AEM session (for example from [tools.aem.live/tools/admin-edit/index.html](https://tools.aem.live/tools/admin-edit/index.html)), then run:
+### Authentication (zero-paste browser login)
+
+By default, the seeder reuses the same browser IMS OAuth flow as `adobe/aem-desktop` (`client_id=darkalley`, local callback `http://localhost:9898/callback`):
+
+1. Uses `IMS_TOKEN` / `--token` if explicitly provided.
+2. Otherwise checks `.da-token.json` (gitignored, mode `0600`) and AEM Desktop's saved token if installed.
+3. Otherwise opens Adobe IMS sign-in in your browser, captures the token automatically, and caches it in `.da-token.json`.
+
+Use `--login` to force a fresh browser sign-in or `--logout` to remove `.da-token.json`.
 
 ```sh
-# Dry run (no network calls)
+# Dry run (no network calls or login)
 node tools/seed-hlx6.mjs --mode smoke --dry-run
 node tools/seed-hlx6.mjs --mode full --dry-run
 
 # Smoke corpus: 375 folders, 753 files (~2 min at 7 RPS)
 # Already exceeds Fastly's 100 req/10s listing limit on recursive crawl
-IMS_TOKEN="<bearer-token>" node tools/seed-hlx6.mjs --mode smoke --bulk-preview
+node tools/seed-hlx6.mjs --mode smoke --bulk-preview
 
 # Full enterprise corpus: 375 folders, 6,003 files (~14 min at 7 RPS)
-IMS_TOKEN="<bearer-token>" node tools/seed-hlx6.mjs --mode full --bulk-preview
+# Resumes automatically from any files already uploaded in smoke mode
+node tools/seed-hlx6.mjs --mode full --bulk-preview
 ```
 
 Add `--bulk-publish` as well if you also want the `live` partition populated for `fetchSitePublishStatusHlx6` testing.

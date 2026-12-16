@@ -9,6 +9,8 @@ helix-importer-ui
 .idea
 .seed-state.json
 .seed-state.json.tmp
+.da-token.json
+.da-token.json.tmp
 
 # Ensure these files are tracked
 !CLAUDE.md
