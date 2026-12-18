@@ -18,7 +18,7 @@ Synthetic AEM Edge Delivery Services (Helix 6 / built-in SourceBus content sourc
 
 ## Seeding content
 
-`tools/seed-hlx6.mjs` uploads valid EDS HTML pages directly to `https://api.aem.live/alexcarol/sites/excat-hlx6-scale-test/source/...` through a shared 7 RPS pacer (below Fastly's 10 RPS / 100-req-per-10s limit), honors `Retry-After` on `429`/`503`, and checkpoints progress in `.seed-state.json` so interrupted runs resume cleanly.
+`tools/seed-hlx6.mjs` uploads valid EDS HTML pages to `https://api.aem.live/alexcarol/sites/excat-hlx6-scale-test/source/...` through a shared 7 RPS pacer (below Fastly's 10 RPS / 100-req-per-10s limit), honors `Retry-After` on `429`/`503`, and checkpoints progress in `.seed-state.json` so interrupted runs resume cleanly.
 
 ### Authentication (zero-paste browser login)
 
@@ -50,3 +50,4 @@ Add `--bulk-publish` as well if you also want the `live` partition populated for
 
 1. Connect `alexcarol/excat-hlx6-scale-test` in Experience Catalyst against `main` (before Phase 1) and observe `HTTP 429` errors during connect/startup sync, document listing, single-page download, and publish-status polling.
 2. Switch `workspace-service` + `frontend` to the Phase 1 branch (`acarolcampre-adobe-fix-da-hlx6-rate-limit-phase-1`), reconnect, browse/download pages, and run Sync ▸ Pull ▸ Content to confirm clean operation without hitting Fastly's rate-limit penalty box.
+
