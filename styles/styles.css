@@ -84,6 +84,10 @@ body.appear {
   display: block;
 }
 
+body.home {
+  background-color: red;
+}
+
 header {
   height: var(--nav-height);
 }

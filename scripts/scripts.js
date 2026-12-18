@@ -162,6 +162,10 @@ export function decorateMain(main) {
 async function loadEager(doc) {
   document.documentElement.lang = 'en';
   decorateTemplateAndTheme();
+  // home page: "/" or "/index" (and "/content/index" in the local workspace preview)
+  if (/^(\/content)?\/(index)?$/.test(window.location.pathname)) {
+    document.body.classList.add('home');
+  }
   const main = doc.querySelector('main');
   if (main) {
     decorateMain(main);
